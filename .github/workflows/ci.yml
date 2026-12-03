@@ -11,7 +11,7 @@ jobs:
     strategy:
       fail-fast: false
       matrix:
-        os: [ubuntu-latest, macos-latest]
+        os: [ubuntu-latest, macos-latest, windows-latest]
     steps:
       - uses: actions/checkout@v4
       - uses: pnpm/action-setup@v4
@@ -22,4 +22,9 @@ jobs:
       - run: pnpm install --frozen-lockfile
       - run: pnpm typecheck
       - run: pnpm build
-      - run: pnpm test
+      - name: Test (POSIX)
+        if: runner.os != 'Windows'
+        run: pnpm test
+      - name: Test (Windows)
+        if: runner.os == 'Windows'
+        run: pnpm exec tsx --import ./bin/silence-sqlite-warning.js --test --test-concurrency=1 src/tool-annotations.test.ts src/config-hints.test.ts src/fast-tools.test.ts src/stdio-server.test.ts src/logger.test.ts src/oauth-store.test.ts src/oauth-refresh-grace.test.ts src/server-shutdown.test.ts
