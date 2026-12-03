@@ -1,5 +1,5 @@
 import { execFileSync, spawn, type ChildProcess } from "node:child_process";
-import { appendFileSync, existsSync, mkdirSync, writeFileSync } from "node:fs";
+import { appendFileSync, existsSync, mkdirSync, readFileSync, readdirSync, renameSync, statSync, writeFileSync } from "node:fs";
 import { join } from "node:path";
 import { pathToFileURL } from "node:url";
 import {
@@ -10,6 +10,9 @@ import {
 
 const MAX_TOOL_OUTPUT_BYTES = 10_240;
 const TAIL_PREVIEW_BYTES = 1_000;
+const MAX_CAPTURED_BYTES = 512 * 1024;
+const CAPTURE_HEAD_BYTES = 32 * 1024;
+const MAX_OUTPUT_FILE_BYTES = 64 * 1024 * 1024;
 
 // 7-bit ANSI CSI, OSC, and 2-char ESC sequences (preserves \r, \n, \t, \b, \x07)
 const ANSI_ESCAPE_RE =
@@ -142,6 +145,17 @@ export function stripAnsiAndDecode(raw: Buffer): string {
   return decoded.replace(ANSI_ESCAPE_RE, "");
 }
 
+function lastCompleteAnsiEnd(text: string): number {
+  ANSI_ESCAPE_RE.lastIndex = 0;
+  let end = 0;
+  let match: RegExpExecArray | null;
+  while ((match = ANSI_ESCAPE_RE.exec(text)) !== null) {
+    end = match.index + match[0].length;
+  }
+  ANSI_ESCAPE_RE.lastIndex = 0;
+  return end;
+}
+
 function encodeFileUri(absPath: string): string {
   return pathToFileURL(absPath).href;
 }
@@ -166,16 +180,35 @@ function trimTailUtf8(buf: Buffer, maxBytes: number): string {
 
 /**
  * Truncates formatted tool output exceeding 10,240 bytes using `agy 1.5.10`'s exact middle-cut formula
- * and saves the full output to `outputTxtPath`.
+ * and saves the full output to `outputTxtPath` if not already streamed to disk.
  */
 export function truncateAndPersistOutput(fullText: string, outputTxtPath: string): string {
-  const fullBuf = Buffer.from(fullText, "utf8");
+  const droppedMatch = /^<dropped (\d+) bytes>\n/.exec(fullText);
+  const droppedBytes = droppedMatch ? Number(droppedMatch[1]) : 0;
+  const text = droppedMatch ? fullText.slice(droppedMatch[0].length) : fullText;
+  const fullBuf = Buffer.from(text, "utf8");
   mkdirSync(join(outputTxtPath, ".."), { recursive: true });
-  writeFileSync(outputTxtPath, fullBuf);
+  if (!existsSync(outputTxtPath)) writeFileSync(outputTxtPath, "");
+
+  let fileSize = 0;
+  try {
+    fileSize = statSync(outputTxtPath).size;
+  } catch {
+    // fallback to 0
+  }
+  if (fileSize === 0 && fullBuf.length > 0) {
+    const persisted = fullBuf.subarray(0, MAX_OUTPUT_FILE_BYTES);
+    writeFileSync(outputTxtPath, persisted);
+    fileSize = persisted.length;
+  }
+  const logTruncated = fileSize >= MAX_OUTPUT_FILE_BYTES;
+  const notes =
+    (logTruncated ? `log truncated at ${MAX_OUTPUT_FILE_BYTES} bytes; full output stops there.\n` : "") +
+    (droppedBytes > 0 ? `dropped ${droppedBytes} bytes from captured output.\n` : "");
 
   const totalBytes = fullBuf.length;
   if (totalBytes <= MAX_TOOL_OUTPUT_BYTES) {
-    return fullText;
+    return `${notes}${text}`;
   }
 
   const fileUri = encodeFileUri(outputTxtPath);
@@ -190,7 +223,7 @@ export function truncateAndPersistOutput(fullText: string, outputTxtPath: string
   const tail = trimTailUtf8(fullBuf, half);
   const removed = totalBytes - Buffer.byteLength(head, "utf8") - Buffer.byteLength(tail, "utf8");
 
-  return `${prefix}${head}\n<truncated ${removed} of ${totalBytes} bytes from the middle of the output>\n${tail}`;
+  return `${notes}${prefix}${head}\n<truncated ${removed} of ${totalBytes} bytes from the middle of the output>\n${tail}`;
 }
 
 /**
@@ -251,20 +284,39 @@ function collectDescendantPids(rootPid: number): number[] {
   return found;
 }
 
+function killWindowsProcessTree(pid: number): boolean {
+  const systemRoot = process.env.SystemRoot || process.env.WINDIR;
+  const taskkillBin = systemRoot ? join(systemRoot, "System32", "taskkill.exe") : "taskkill.exe";
+  try {
+    execFileSync(taskkillBin, ["/PID", String(pid), "/T", "/F"], {
+      stdio: "ignore",
+      timeout: 3_000,
+      windowsHide: true,
+    });
+    return true;
+  } catch {
+    return false;
+  }
+}
+
 function killProcessTreeHard(shellPid: number | undefined, wrapperProc: ChildProcess): void {
   const targetPid = shellPid ?? wrapperProc.pid;
-  if (targetPid && process.platform !== "win32") {
-    const descendants = collectDescendantPids(targetPid);
-    try {
-      process.kill(-targetPid, "SIGKILL");
-    } catch {
-      // ignore ESRCH
-    }
-    for (const dpid of descendants.reverse()) {
+  if (targetPid) {
+    if (process.platform === "win32") {
+      killWindowsProcessTree(targetPid);
+    } else {
+      const descendants = collectDescendantPids(targetPid);
       try {
-        process.kill(dpid, "SIGKILL");
+        process.kill(-targetPid, "SIGKILL");
       } catch {
         // ignore ESRCH
+      }
+      for (const dpid of descendants.reverse()) {
+        try {
+          process.kill(dpid, "SIGKILL");
+        } catch {
+          // ignore ESRCH
+        }
       }
     }
   }
@@ -301,11 +353,79 @@ export interface ManagedTaskRecord {
   stepOutputPath: string;
   cleanChunks: Buffer[];
   cleanByteLength: number;
+  droppedBytes?: number;
   proc: ChildProcess;
   shellPid?: number;
   backgrounded: boolean;
   fullResultDeliveredViaStatus: boolean;
   waiters: Set<() => void>;
+}
+
+function appendBoundedCapture(record: ManagedTaskRecord, buf: Buffer): void {
+  if (buf.length === 0) return;
+  let head = record.cleanChunks[0] ?? Buffer.alloc(0);
+  const tail = record.cleanChunks.slice(1);
+  let rest = buf;
+
+  if (head.length < CAPTURE_HEAD_BYTES) {
+    const take = Math.min(CAPTURE_HEAD_BYTES - head.length, rest.length);
+    head = head.length === 0 ? Buffer.from(rest.subarray(0, take)) : Buffer.concat([head, rest.subarray(0, take)]);
+    rest = rest.subarray(take);
+  }
+
+  let tailBytes = tail.reduce((sum, part) => sum + part.length, 0);
+  const maxTail = MAX_CAPTURED_BYTES - CAPTURE_HEAD_BYTES;
+  if (rest.length >= maxTail) {
+    record.droppedBytes = (record.droppedBytes ?? 0) + tailBytes + rest.length - maxTail;
+    tail.length = 0;
+    tail.push(Buffer.from(rest.subarray(rest.length - maxTail)));
+    tailBytes = maxTail;
+  } else if (rest.length > 0) {
+    tail.push(Buffer.from(rest));
+    tailBytes += rest.length;
+    while (tailBytes > maxTail) {
+      const excess = tailBytes - maxTail;
+      const first = tail[0]!;
+      if (first.length <= excess) {
+        record.droppedBytes = (record.droppedBytes ?? 0) + first.length;
+        tail.shift();
+        tailBytes -= first.length;
+      } else {
+        record.droppedBytes = (record.droppedBytes ?? 0) + excess;
+        tail[0] = first.subarray(excess);
+        tailBytes -= excess;
+      }
+    }
+  }
+
+  record.cleanChunks = [head, ...tail];
+  record.cleanByteLength = head.length + tailBytes;
+}
+
+function getCapturedBytes(record: ManagedTaskRecord): Buffer {
+  return Buffer.concat(record.cleanChunks);
+}
+
+interface CappedFileState {
+  bytes: number;
+  truncated: boolean;
+}
+
+function appendCapped(filePath: string, buf: Buffer, state: CappedFileState): void {
+  if (state.truncated) return;
+  const room = MAX_OUTPUT_FILE_BYTES - state.bytes;
+  if (room <= 0) {
+    state.truncated = true;
+    return;
+  }
+  const part = buf.length > room ? buf.subarray(0, room) : buf;
+  try {
+    appendFileSync(filePath, part);
+  } catch {
+    return;
+  }
+  state.bytes += part.length;
+  if (part.length < buf.length || state.bytes >= MAX_OUTPUT_FILE_BYTES) state.truncated = true;
 }
 
 export interface SessionTaskContext {
@@ -335,13 +455,19 @@ function buildCommandEnv(workspace: string): NodeJS.ProcessEnv {
   };
 }
 
-function formatCompletedCommandBody(exitCode: number, cleanOutput: string, includeTimestamps?: { created: string; completed: string }): string {
+function formatCompletedCommandBody(
+  exitCode: number,
+  cleanOutput: string,
+  includeTimestamps?: { created: string; completed: string },
+  droppedBytes = 0,
+): string {
+  const droppedPrefix = droppedBytes > 0 ? `<dropped ${droppedBytes} bytes>\n` : "";
   const header = includeTimestamps
     ? `Created At: ${includeTimestamps.created}\nCompleted At: ${includeTimestamps.completed}\n`
     : "";
   const payload =
     cleanOutput.length > 0 ? `Command output:\n${cleanOutput}` : "No output from the command.";
-  return `${header}Command exited with code ${exitCode}.\n\n${payload}`;
+  return `${droppedPrefix}${header}Command exited with code ${exitCode}.\n\n${payload}`;
 }
 
 export async function executeRunCommand(
@@ -373,8 +499,10 @@ export async function executeRunCommand(
     "output.txt",
   );
   mkdirSync(tasksDir, { recursive: true });
+  mkdirSync(join(stepOutputPath, ".."), { recursive: true });
   const logPath = join(tasksDir, `task-${stepIndex}.log`);
   writeFileSync(logPath, "");
+  writeFileSync(stepOutputPath, "");
 
   const createdLocal = formatAgyTimestamp();
   const startUtc = formatAgyUtcTimestamp();
@@ -419,8 +547,9 @@ export async function executeRunCommand(
     logPath,
     logUri: encodeFileUri(logPath),
     stepOutputPath,
-    cleanChunks: [],
+    cleanChunks: [Buffer.alloc(0)],
     cleanByteLength: 0,
+    droppedBytes: 0,
     proc,
     shellPid: pyBin ? undefined : proc.pid,
     backgrounded: false,
@@ -428,19 +557,35 @@ export async function executeRunCommand(
     waiters: new Set(),
   };
 
-  const onChunk = (chunk: Buffer) => {
-    const cleaned = stripAnsiAndDecode(chunk);
+  const logState: CappedFileState = { bytes: 0, truncated: false };
+  const outputState: CappedFileState = { bytes: 0, truncated: false };
+  let ansiCarry = "";
+  const utf8Decoder = new TextDecoder("utf-8", { fatal: false });
+  const ingest = (decoded: string, final = false) => {
+    let source = ansiCarry + decoded;
+    if (final) {
+      ansiCarry = "";
+    } else {
+      const completeEnd = lastCompleteAnsiEnd(source);
+      const tail = source.slice(completeEnd);
+      const escAt = tail.indexOf("\x1b");
+      if (escAt >= 0) {
+        ansiCarry = tail.slice(escAt);
+        source = source.slice(0, completeEnd + escAt);
+      } else {
+        ansiCarry = "";
+      }
+    }
+    const cleaned = source.replace(ANSI_ESCAPE_RE, "");
     if (cleaned.length === 0) return;
     const cleanBuf = Buffer.from(cleaned, "utf8");
-    record.cleanChunks.push(cleanBuf);
-    record.cleanByteLength += cleanBuf.length;
+    appendBoundedCapture(record, cleanBuf);
     record.lastProgressMs = Date.now();
-    try {
-      appendFileSync(logPath, cleanBuf);
-    } catch {
-      // ignore disk errors after teardown
-    }
+    appendCapped(logPath, cleanBuf, logState);
+    appendCapped(stepOutputPath, cleanBuf, outputState);
   };
+  const onChunk = (chunk: Buffer) => ingest(utf8Decoder.decode(chunk));
+  const flushAnsiCarry = () => ingest("", true);
 
   proc.stdout?.on("data", onChunk);
   proc.stderr?.on("data", onChunk);
@@ -457,6 +602,7 @@ export async function executeRunCommand(
           const parsedPid = Number(line.slice(4));
           if (Number.isInteger(parsedPid) && parsedPid > 0) {
             record.shellPid = parsedPid;
+            persistTaskSidecar(record);
           }
         } else if (line.startsWith("SIG:")) {
           const sigNum = Number(line.slice(4));
@@ -470,6 +616,7 @@ export async function executeRunCommand(
 
   const exitPromise = new Promise<void>((resolveExit) => {
     proc.once("close", (code, signal) => {
+      flushAnsiCarry();
       if (record.killedByUser) {
         record.status = "CANCELED";
       } else if (
@@ -488,6 +635,7 @@ export async function executeRunCommand(
       } else if (signal) {
         record.exitCode = 128;
       }
+      persistTaskSidecar(record);
 
       if (record.backgrounded) {
         const tsUtc = formatAgyUtcTimestamp();
@@ -499,8 +647,8 @@ export async function executeRunCommand(
             delivered: false,
           });
         } else {
-          const cleanOut = Buffer.concat(record.cleanChunks).toString("utf8");
-          const rawBody = formatCompletedCommandBody(record.exitCode, cleanOut);
+          const cleanOut = getCapturedBytes(record).toString("utf8");
+          const rawBody = formatCompletedCommandBody(record.exitCode, cleanOut, undefined, record.droppedBytes ?? 0);
           const truncatedBody = truncateAndPersistOutput(rawBody, record.stepOutputPath);
           ctx.pushNotice({
             ts: tsUtc,
@@ -531,11 +679,11 @@ export async function executeRunCommand(
       return { text: "Tool execution was canceled", isError: true };
     }
     const completedLocal = formatAgyTimestamp();
-    const cleanOut = Buffer.concat(record.cleanChunks).toString("utf8");
+    const cleanOut = getCapturedBytes(record).toString("utf8");
     const fullFormatted = formatCompletedCommandBody(record.exitCode, cleanOut, {
       created: createdLocal,
       completed: completedLocal,
-    });
+    }, record.droppedBytes ?? 0);
     return {
       text: truncateAndPersistOutput(fullFormatted, record.stepOutputPath),
     };
@@ -544,8 +692,9 @@ export async function executeRunCommand(
   // Transition to background task
   record.backgrounded = true;
   ctx.tasksByStep.set(stepIndex, record);
+  persistTaskSidecar(record);
 
-  const currentCleanBytes = Buffer.concat(record.cleanChunks);
+  const currentCleanBytes = getCapturedBytes(record);
   const preview = buildTailLogPreview(currentCleanBytes);
   let out =
     `Tool is running as a background task with task id: ${record.taskId}\n` +
@@ -631,6 +780,88 @@ function waitOnTaskRecord(record: ManagedTaskRecord, timeoutMs: number): Promise
   });
 }
 
+export interface TaskSidecar {
+  taskId: string;
+  stepIndex: number;
+  commandLine: string;
+  toolSummary: string;
+  isDaemon: boolean;
+  startTimeIsoUtc: string;
+  status: TaskStatusEnum;
+  exitCode: number;
+  shellPid?: number;
+  logPath: string;
+  logUri: string;
+}
+
+function sidecarPathOf(logPath: string): string {
+  return logPath.endsWith(".log") ? `${logPath.slice(0, -4)}.json` : `${logPath}.json`;
+}
+
+function persistTaskSidecar(record: ManagedTaskRecord): void {
+  const target = sidecarPathOf(record.logPath);
+  const payload: TaskSidecar = {
+    taskId: record.taskId,
+    stepIndex: record.stepIndex,
+    commandLine: record.commandLine,
+    toolSummary: record.toolSummary,
+    isDaemon: record.isDaemon,
+    startTimeIsoUtc: record.startTimeIsoUtc,
+    status: record.status,
+    exitCode: record.exitCode,
+    ...(record.shellPid ? { shellPid: record.shellPid } : {}),
+    logPath: record.logPath,
+    logUri: record.logUri,
+  };
+  try {
+    const tmp = `${target}.tmp`;
+    writeFileSync(tmp, JSON.stringify(payload));
+    renameSync(tmp, target);
+  } catch {
+    // Ignore sidecar write failures.
+  }
+}
+
+function tasksDirOf(ctx: SessionTaskContext): string {
+  return join(ctx.stateRoot, "brain", ctx.sessionUuid, ".system_generated", "tasks");
+}
+
+export function readTaskSidecars(ctx: SessionTaskContext): TaskSidecar[] {
+  const dir = tasksDirOf(ctx);
+  if (!existsSync(dir)) return [];
+  const out: TaskSidecar[] = [];
+  for (const name of readdirSync(dir)) {
+    if (!name.endsWith(".json")) continue;
+    try {
+      out.push(JSON.parse(readFileSync(join(dir, name), "utf8")) as TaskSidecar);
+    } catch {
+      // Ignore corrupt sidecar files.
+    }
+  }
+  return out.sort((a, b) => a.stepIndex - b.stepIndex);
+}
+
+function isPidAlive(pid?: number): boolean {
+  if (!pid || pid <= 0) return false;
+  try {
+    process.kill(pid, 0);
+    return true;
+  } catch {
+    return false;
+  }
+}
+
+function readLogTailText(logPath: string, maxChars = TAIL_PREVIEW_BYTES * 2): string {
+  try {
+    const size = statSync(logPath).size;
+    const buf = readFileSync(logPath);
+    const start = Math.max(0, size - maxChars * 4);
+    return stripAnsiAndDecode(buf.subarray(start)).slice(-maxChars);
+  } catch {
+    return "";
+  }
+}
+
 export async function executeManageTask(
   ctx: SessionTaskContext,
   args: Record<string, unknown>,
@@ -638,30 +869,44 @@ export async function executeManageTask(
 ): Promise<{ text: string; suppressNoticeTaskId?: string }> {
   const action = String(args.Action ?? "");
   const created = formatAgyTimestamp();
+  const orphanSidecars = readTaskSidecars(ctx).filter((s) => !ctx.tasksByStep.has(s.stepIndex));
 
   if (action === "list") {
     const running = [...ctx.tasksByStep.values()]
       .filter((t) => t.status === "RUNNING")
       .sort((a, b) => a.stepIndex - b.stepIndex);
+    const ghostRunning = orphanSidecars.filter((s) => isPidAlive(s.shellPid));
     const completed = formatAgyTimestamp();
-    if (running.length === 0) {
+    if (running.length === 0 && ghostRunning.length === 0) {
       return {
         text: `Created At: ${created}\nCompleted At: ${completed}\nNo background tasks are currently running.`,
       };
     }
-    const items = running.map((t) => ({
-      taskId: t.taskId,
-      toolName: "run_command",
-      toolSummary: t.toolSummary,
-      description: t.commandLine,
-      startTime: t.startTimeIsoUtc,
-      logUri: t.logUri,
-      ...(t.isDaemon ? { isDaemon: true } : {}),
-    }));
+    const items = [
+      ...running.map((t) => ({
+        taskId: t.taskId,
+        toolName: "run_command",
+        toolSummary: t.toolSummary,
+        description: t.commandLine,
+        startTime: t.startTimeIsoUtc,
+        logUri: t.logUri,
+        ...(t.isDaemon ? { isDaemon: true } : {}),
+      })),
+      ...ghostRunning.map((s) => ({
+        taskId: s.taskId,
+        toolName: "run_command",
+        toolSummary: s.toolSummary,
+        description: s.commandLine,
+        startTime: s.startTimeIsoUtc,
+        logUri: s.logUri,
+        ...(s.isDaemon ? { isDaemon: true } : {}),
+        restoredFromDisk: true,
+      })),
+    ];
     return {
       text:
         `Created At: ${created}\nCompleted At: ${completed}\n` +
-        `You have ${running.length} background task(s) currently running:\n` +
+        `You have ${items.length} background task(s) currently running:\n` +
         JSON.stringify(items),
     };
   }
@@ -673,6 +918,22 @@ export async function executeManageTask(
 
   if (action === "status") {
     if (!record) {
+      const ghost = orphanSidecars.find((s) => s.stepIndex === stepIndex);
+      if (ghost) {
+        const alive = isPidAlive(ghost.shellPid);
+        const completed = formatAgyTimestamp();
+        const tail = readLogTailText(ghost.logPath);
+        let out =
+          `Created At: ${created}\nCompleted At: ${completed}\n` +
+          `Task: ${ghost.taskId}\n` +
+          `Status: ${alive ? "RUNNING" : "EXITED (process no longer alive)"}\n` +
+          `Log: ${ghost.logUri}\n`;
+        if (tail.length > 0) out += `Log output:\n${tail}\n`;
+        out += alive
+          ? "\n[stdio server was restarted; task restored from disk. send_input is unavailable, kill still works.]"
+          : `\n[stdio server was restarted; exit code: ${ghost.exitCode}]`;
+        return { text: out, suppressNoticeTaskId: ghost.taskId };
+      }
       if (stepIndex < 0 || stepIndex > totalSteps) {
         throw new AgyToolExecutionError(
           `task "${resolvedId}" refers to a non-existent step index ${stepIndex} (total steps: ${totalSteps})`,
@@ -688,12 +949,11 @@ export async function executeManageTask(
       await waitOnTaskRecord(record, holdMs);
     }
 
-    // Deliver the full result (including exact exit code) the first time status observes completion
     if (record.status === "DONE" && !record.fullResultDeliveredViaStatus) {
       record.fullResultDeliveredViaStatus = true;
       ctx.markNoticeDelivered(record.taskId);
-      const cleanOut = Buffer.concat(record.cleanChunks).toString("utf8");
-      const rawBody = formatCompletedCommandBody(record.exitCode, cleanOut);
+      const cleanOut = getCapturedBytes(record).toString("utf8");
+      const rawBody = formatCompletedCommandBody(record.exitCode, cleanOut, undefined, record.droppedBytes ?? 0);
       const truncatedBody = truncateAndPersistOutput(rawBody, record.stepOutputPath);
       return {
         text: `Task id "${record.taskId}" finished with result:\n${truncatedBody}\nLog: ${record.logUri}`,
@@ -702,7 +962,7 @@ export async function executeManageTask(
     }
 
     const completed = formatAgyTimestamp();
-    const cleanBytes = Buffer.concat(record.cleanChunks);
+    const cleanBytes = getCapturedBytes(record);
     const preview = buildTailLogPreview(cleanBytes);
     let out =
       `Created At: ${created}\nCompleted At: ${completed}\n` +
@@ -726,6 +986,12 @@ export async function executeManageTask(
       throw new AgyToolExecutionError('Input is required for the "send_input" action');
     }
     if (!record) {
+      const ghost = orphanSidecars.find((s) => s.stepIndex === stepIndex);
+      if (ghost) {
+        throw new AgyToolExecutionError(
+          `cannot send_input task "${ghost.taskId}": process was detached when the stdio server restarted; stdin is not available`,
+        );
+      }
       throw new AgyToolExecutionError(
         `task "${resolvedId}" refers to a non-existent step index ${stepIndex} (total steps: ${totalSteps})`,
       );
@@ -747,6 +1013,44 @@ export async function executeManageTask(
 
   if (action === "kill") {
     if (!record) {
+      const ghost = orphanSidecars.find((s) => s.stepIndex === stepIndex);
+      if (ghost && isPidAlive(ghost.shellPid)) {
+        const pid = ghost.shellPid!;
+        let killed = false;
+        if (process.platform === "win32") {
+          killed = killWindowsProcessTree(pid);
+          if (!killed) {
+            try {
+              process.kill(pid, "SIGKILL");
+              killed = true;
+            } catch {
+              // ignore
+            }
+          }
+        } else {
+          for (const target of [-pid, pid]) {
+            try {
+              process.kill(target, "SIGKILL");
+              killed = true;
+            } catch {
+              // Try process group then single pid.
+            }
+          }
+        }
+        if (!killed) {
+          throw new AgyToolExecutionError(`cannot kill task "${ghost.taskId}": failed to signal pid ${pid}`);
+        }
+        try {
+          writeFileSync(sidecarPathOf(ghost.logPath), JSON.stringify({ ...ghost, status: "CANCELED", exitCode: 137 }));
+        } catch {
+          // Ignore sidecar update failure.
+        }
+        const completed = formatAgyTimestamp();
+        return {
+          text: `Created At: ${created}\nCompleted At: ${completed}\nTask "${ghost.taskId}" cancelled (restored from disk).`,
+          suppressNoticeTaskId: ghost.taskId,
+        };
+      }
       throw new AgyToolExecutionError(
         `task "${resolvedId}" refers to a non-existent step index ${stepIndex} (total steps: ${totalSteps})`,
       );
@@ -760,6 +1064,7 @@ export async function executeManageTask(
     killProcessTreeHard(record.shellPid, record.proc);
     await waitOnTaskRecord(record, 1_500);
     record.status = "CANCELED";
+    persistTaskSidecar(record);
     const completed = formatAgyTimestamp();
     return {
       text: `Created At: ${created}\nCompleted At: ${completed}\nTask "${record.taskId}" cancelled.`,

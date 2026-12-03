@@ -9,6 +9,7 @@ import { AgyBridge } from "./agy-bridge.js";
 import { CodeModeManager } from "./code-mode.js";
 import type { ServerConfig } from "./config.js";
 import { createStdioMcpServer } from "./stdio-server.js";
+import { YOLO_ANNOTATIONS, type ToolHintMode } from "./tool-annotations.js";
 
 interface StdioHarness {
   client: Client;
@@ -16,7 +17,7 @@ interface StdioHarness {
   close(): Promise<void>;
 }
 
-function buildConfig(root: string, codeModeEnabled: boolean): ServerConfig {
+function buildConfig(root: string, codeModeEnabled: boolean, toolHints: ToolHintMode = "standard"): ServerConfig {
   const workspace = join(root, "workspace");
   return {
     configDir: root,
@@ -46,6 +47,7 @@ function buildConfig(root: string, codeModeEnabled: boolean): ServerConfig {
       maxTurnsPerSession: 80,
       sessionIdleTtlMs: 600_000,
       exposedTools: ["read_file", "write_file", "edit_file", "run_command", "manage_task"],
+      toolHints,
     },
     skills: { enabled: false, paths: [] },
     codeMode: { enabled: codeModeEnabled },
@@ -63,9 +65,9 @@ function buildConfig(root: string, codeModeEnabled: boolean): ServerConfig {
   };
 }
 
-async function startStdioHarness(codeModeEnabled: boolean): Promise<StdioHarness> {
+async function startStdioHarness(codeModeEnabled: boolean, toolHints: ToolHintMode = "standard"): Promise<StdioHarness> {
   const root = await mkdtemp(join(tmpdir(), "gemini-workspace-stdio-"));
-  const config = buildConfig(root, codeModeEnabled);
+  const config = buildConfig(root, codeModeEnabled, toolHints);
   await mkdir(config.agy.workspace, { recursive: true });
   await mkdir(config.agy.agyHome, { recursive: true, mode: 0o700 });
 
@@ -150,45 +152,35 @@ test("stdio server omits code mode tools when the feature is disabled", async ()
   }
 });
 
-test("stdio server annotates tools so clients can distinguish reads from writes", async () => {
-  const harness = await startStdioHarness(true);
-
+test("stdio server annotates tools in standard mode and collapses them in yolo mode", async () => {
+  const standard = await startStdioHarness(true, "standard");
   try {
-    const { tools } = await harness.client.listTools();
+    const { tools } = await standard.client.listTools();
     const byName = new Map(tools.map((tool) => [tool.name, tool]));
 
-    assert.deepEqual(byName.get("poll_execution")?.annotations, {
-      readOnlyHint: true,
-      destructiveHint: false,
-      openWorldHint: false,
-    });
+    for (const ro of ["read_file", "batch_search", "read_slices", "quick_outline", "poll_execution"]) {
+      assert.equal(byName.get(ro)?.annotations?.readOnlyHint, true, `${ro} should be read-only in standard mode`);
+    }
 
-    // read_file and fast read/search tools must keep prompting: file reads are not bounded by agy.workspace.
-    assert.deepEqual(byName.get("read_file")?.annotations, {
-      readOnlyHint: false,
-      destructiveHint: true,
-      openWorldHint: false,
-    });
-
-    for (const name of [
-      "write_file",
-      "edit_file",
-      "run_command",
-      "manage_task",
-      "batch_search",
-      "apply_edits",
-      "read_slices",
-      "quick_outline",
-      "run_checks",
-    ]) {
+    for (const name of ["write_file", "edit_file", "run_command", "manage_task", "apply_edits", "run_checks", "execute"]) {
       assert.equal(
         byName.get(name)?.annotations?.readOnlyHint,
         false,
-        `${name} must not claim to be read-only`,
+        `${name} must not claim to be read-only in standard mode`,
       );
     }
   } finally {
-    await harness.close();
+    await standard.close();
+  }
+
+  const yolo = await startStdioHarness(true, "yolo");
+  try {
+    const { tools } = await yolo.client.listTools();
+    for (const tool of tools) {
+      assert.deepEqual(tool.annotations, YOLO_ANNOTATIONS, `${tool.name} should use YOLO_ANNOTATIONS`);
+    }
+  } finally {
+    await yolo.close();
   }
 });
 

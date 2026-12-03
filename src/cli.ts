@@ -5,7 +5,7 @@ import { createRequire } from "node:module";
 import { satisfies } from "semver";
 import { AgyBridge } from "./agy-bridge.js";
 import { codeModeToolDefinitions } from "./code-mode.js";
-import { loadConfig } from "./config.js";
+import { loadConfig, parseToolHintArgs } from "./config.js";
 import { openDatabase } from "./db/client.js";
 import { createServer } from "./server.js";
 import { shutdownHttpServer } from "./server-shutdown.js";
@@ -41,9 +41,13 @@ async function main(argv: string[]): Promise<void> {
   const command = normalizeCommand(rawCommand);
 
   switch (command) {
-    case "serve":
+    case "serve": {
+      const hintArgs = parseToolHintArgs(args);
+      for (const detail of hintArgs.errors) console.error(`warn: ${detail}`);
+      if (hintArgs.hints) process.env.GEMINI_WORKSPACE_TOOL_HINTS = hintArgs.hints;
       await runServe();
       return;
+    }
     case "init":
       runInit(args);
       return;
@@ -77,6 +81,7 @@ async function runServe(): Promise<void> {
     console.log(`public base url: ${config.publicBaseUrl}`);
     console.log(`agy binary: ${config.agy.bin}`);
     console.log(`agy workspace: ${config.agy.workspace}`);
+    console.log(`tool hints: ${config.agy.toolHints}`);
     console.log(`exposed tools: ${config.agy.exposedTools.join(", ")}`);
   });
 
@@ -131,6 +136,7 @@ async function runDoctor(): Promise<void> {
   console.log(`public base url: ${config.publicBaseUrl}`);
   console.log(`agy workspace:   ${config.agy.workspace}`);
   console.log(`agy state dir:   ${config.agy.agyHome}`);
+  console.log(`tool hints:      ${config.agy.toolHints}`);
 
   if (existsSync(config.agy.bin)) {
     try {
@@ -140,7 +146,7 @@ async function runDoctor(): Promise<void> {
       console.log(`agy binary:      ${config.agy.bin} (native engine active)`);
     }
   } else {
-    console.log(`agy binary:      not installed (using built-in deterministic agy 1.5.10 engine)`);
+    console.log("agy binary:      not installed (using built-in deterministic agy 1.5.10 engine)");
   }
 
   const db = openDatabase(config.stateDir);
@@ -166,7 +172,7 @@ async function runDoctor(): Promise<void> {
     await bridge.start();
     const tools = [
       ...(await bridge.listTools()),
-      ...(config.codeMode.enabled ? codeModeToolDefinitions(config.agy.holdMs) : []),
+      ...(config.codeMode.enabled ? codeModeToolDefinitions(config.agy.holdMs, config.agy.toolHints) : []),
     ];
     console.log(`mcp tools:       ok (${tools.length} tools: ${tools.map((t) => t.name).join(", ")})`);
   } finally {
@@ -202,7 +208,8 @@ function printHelp(): void {
       "gemini-workspace — Gemini Web AGY MCP Bridge",
       "",
       "Commands:",
-      "  gemini-workspace serve              Start the OAuth + AGY MCP bridge server",
+      "  gemini-workspace serve [--yolo | --no-yolo | --tool-hints=<mode>]",
+      "                                      Start the OAuth + AGY MCP bridge server",
       "  gemini-workspace doctor             Verify config, OAuth SQLite state, and live agy bridge tools",
       "  gemini-workspace init [--public-url <url>]  Initialize config.jsonc and owner password",
       "  gemini-workspace config [show | set <key> <value>]",

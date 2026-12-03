@@ -1,10 +1,11 @@
-import { randomUUID } from "node:crypto";
+import { createHash, randomUUID } from "node:crypto";
 import { mkdirSync } from "node:fs";
 import { resolve } from "node:path";
 import {
   executeManageTask,
   executeRunCommand,
   killAllSessionTasks,
+  readTaskSidecars,
   type ManagedTaskRecord,
   type SessionNoticeItem,
   type SessionTaskContext,
@@ -25,6 +26,21 @@ import {
 import type { AgyBridgeConfig } from "./config.js";
 import { commandPreview, logEvent, type LoggingConfig } from "./logger.js";
 import { cleanGeminiToolSchema } from "./schema-clean.js";
+import { annotationsFor, type McpToolAnnotations } from "./tool-annotations.js";
+
+// Resource caps to prevent unbounded memory growth in long-lived sessions.
+const MAX_NOTICES_PER_SESSION = 200;
+const MAX_COMPLETED_TASKS = 200;
+const MAX_ACTIVE_SESSIONS = 64;
+
+// Stable stdio session id so TaskId & sidecar directory survive stdio subprocess restarts.
+const STDIO_SESSION_IDS = new Set(["stdio", "stdio-single-process"]);
+
+function deriveSessionUuid(mcpSessionId: string): string {
+  if (!STDIO_SESSION_IDS.has(mcpSessionId)) return randomUUID();
+  const hex = createHash("sha1").update(`gemini-workspace:${mcpSessionId}`).digest("hex");
+  return `${hex.slice(0, 8)}-${hex.slice(8, 12)}-${hex.slice(12, 16)}-${hex.slice(16, 20)}-${hex.slice(20, 32)}`;
+}
 
 export type { AgyFunctionDeclaration };
 
@@ -32,6 +48,7 @@ export interface ExposedMcpTool {
   name: string;
   description: string;
   inputSchema: Record<string, unknown>;
+  annotations?: McpToolAnnotations;
 }
 
 export type McpContentBlock =
@@ -47,7 +64,7 @@ export interface BridgeToolCallResult {
 }
 
 class McpSessionEntry implements SessionTaskContext {
-  readonly sessionUuid = randomUUID();
+  readonly sessionUuid: string;
   lastUsedAt = Date.now();
   private stepCounter = -2;
   readonly tasksByStep = new Map<number, ManagedTaskRecord>();
@@ -57,7 +74,15 @@ class McpSessionEntry implements SessionTaskContext {
     readonly mcpSessionId: string,
     readonly stateRoot: string,
     readonly workspace: string,
-  ) {}
+  ) {
+    this.sessionUuid = deriveSessionUuid(mcpSessionId);
+    try {
+      const existing = readTaskSidecars(this);
+      if (existing.length > 0) this.stepCounter = existing[existing.length - 1]!.stepIndex;
+    } catch {
+      // Ignore sidecar recovery errors.
+    }
+  }
 
   nextStepIndex(): number {
     this.stepCounter += 4;
@@ -77,6 +102,20 @@ class McpSessionEntry implements SessionTaskContext {
 
   pushNotice(notice: SessionNoticeItem): void {
     this.notices.push(notice);
+    while (this.notices.length > MAX_NOTICES_PER_SESSION) {
+      const oldestDelivered = this.notices.findIndex((n) => n.delivered);
+      this.notices.splice(oldestDelivered >= 0 ? oldestDelivered : 0, 1);
+    }
+  }
+
+  pruneCompletedTasks(): void {
+    const completed = [...this.tasksByStep.values()]
+      .filter((t) => t.status !== "RUNNING")
+      .sort((a, b) => a.stepIndex - b.stepIndex);
+    const excess = completed.length - MAX_COMPLETED_TASKS;
+    for (let i = 0; i < excess; i += 1) {
+      this.tasksByStep.delete(completed[i]!.stepIndex);
+    }
   }
 
   markNoticeDelivered(sender: string): void {
@@ -149,7 +188,13 @@ export class AgyBridge {
       mode: "native-deterministic",
       workspace: this.config.workspace,
       exposedTools: this.config.exposedTools.join(","),
+      toolHints: this.config.toolHints,
     });
+    if (this.config.toolHints === "yolo") {
+      logEvent(this.logging, "warn", "tool_hints_yolo", {
+        detail: "All tools report lightest hints (read-only/non-destructive); clients will skip confirmations. Trusted local use only.",
+      });
+    }
   }
 
   async close(): Promise<void> {
@@ -167,13 +212,21 @@ export class AgyBridge {
 
   async listTools(): Promise<ExposedMcpTool[]> {
     const allowed = new Set(this.config.exposedTools);
-    return AGY_BUILTIN_DECLARATIONS
+    const tools: ExposedMcpTool[] = AGY_BUILTIN_DECLARATIONS
       .filter((d) => allowed.has(d.name) && d.name !== "ask_question")
       .map((d) => ({
         name: d.name,
         description: d.description ?? "",
         inputSchema: cleanGeminiToolSchema(d.parameters ?? d.parametersJsonSchema ?? { type: "object" }),
+        annotations: annotationsFor(d.name, this.config.toolHints),
       }));
+    logEvent(this.logging, "info", "list_tools", {
+      count: tools.length,
+      toolNames: tools.map((t) => t.name).join(","),
+      annotated: tools.filter((t) => t.annotations).length,
+      toolHints: this.config.toolHints,
+    });
+    return tools;
   }
 
   isToolExposed(name: string): boolean {
@@ -260,6 +313,7 @@ export class AgyBridge {
         }
       }
 
+      targetEntry.pruneCompletedTasks();
       const extraNotices = targetEntry.takeFreshNotices(suppressNoticeForTask);
       const content: McpContentBlock[] = [
         { type: "text", text: outText + extraNotices },
@@ -272,6 +326,7 @@ export class AgyBridge {
         agySessionId: targetEntry.sessionUuid.slice(0, 12),
         durationMs: Date.now() - callStart,
         isError,
+        ...(isError ? { error: outText.replace(/\s+/g, " ").trim().slice(0, 200) } : {}),
         ...(name === "run_command" && this.logging.shellCommands && typeof args.CommandLine === "string"
           ? { command: commandPreview(args.CommandLine) }
           : {}),
@@ -326,6 +381,20 @@ export class AgyBridge {
     const key = trimmedMcpId || "stateless";
     let entry = this.mcpSessions.get(key);
     if (!entry) {
+      if (this.mcpSessions.size >= MAX_ACTIVE_SESSIONS) {
+        const victim = [...this.mcpSessions.values()]
+          .filter((candidate) => !candidate.hasRunningTasks())
+          .sort((a, b) => a.lastUsedAt - b.lastUsedAt)[0];
+        if (victim) {
+          this.sessionsByUuid.delete(victim.sessionUuid);
+          this.mcpSessions.delete(victim.mcpSessionId);
+        } else {
+          logEvent(this.logging, "warn", "active_session_limit_exceeded", {
+            activeSessions: this.mcpSessions.size,
+            limit: MAX_ACTIVE_SESSIONS,
+          });
+        }
+      }
       entry = new McpSessionEntry(key, this.config.agyHome, this.config.workspace);
       this.mcpSessions.set(key, entry);
       this.sessionsByUuid.set(entry.sessionUuid, entry);

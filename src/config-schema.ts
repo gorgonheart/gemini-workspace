@@ -1,4 +1,5 @@
 import * as z from "zod/v4";
+import { TOOL_HINT_MODES } from "./tool-annotations.js";
 
 export const GEMINI_WORKSPACE_CONFIG_VERSION = 1 as const;
 
@@ -36,6 +37,7 @@ const agyConfigSchema = z.object({
   maxTurnsPerSession: z.number().int().min(5).max(1_000).default(80),
   sessionIdleTtlMs: z.number().int().min(60_000).max(24 * 60 * 60_000).default(30 * 60_000),
   exposedTools: z.array(z.string().trim().min(1)).min(1).default([...DEFAULT_AGY_EXPOSED_TOOLS]),
+  toolHints: z.enum(TOOL_HINT_MODES).default("standard"),
 }).passthrough().prefault({});
 
 const skillsConfigSchema = z.object({

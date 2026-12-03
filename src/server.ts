@@ -185,8 +185,9 @@ export async function createServer(
 
       mcpServer.setRequestHandler(ListToolsRequestSchema, async () => {
         const agyTools = await bridge.listTools();
-        const extraTools = codeMode ? codeModeToolDefinitions(config.agy.holdMs) : [];
-        return { tools: [...agyTools, ...fastToolDefinitions(), ...extraTools] };
+        const fastTools = fastToolDefinitions(config.agy.toolHints);
+        const extraTools = codeMode ? codeModeToolDefinitions(config.agy.holdMs, config.agy.toolHints) : [];
+        return { tools: [...agyTools, ...fastTools, ...extraTools] };
       });
 
       mcpServer.setRequestHandler(CallToolRequestSchema, async (callReq) => {
