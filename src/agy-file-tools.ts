@@ -6,6 +6,7 @@ import {
   mkdirSync,
   openSync,
   readFileSync,
+  readSync,
   statSync,
   writeFileSync,
   writeSync,
@@ -27,6 +28,8 @@ export interface FileToolExecutionOutput {
 const MAX_READ_LINES = 800;
 const MAX_READ_BYTES = 46_080;
 const MAX_FILE_SIZE_BYTES = 100 * 1024 * 1024; // 100 MiB
+const MAX_HEADER_BYTES = 512;
+const MAX_MEDIA_BYTES = 8 * 1024 * 1024; // 8 MiB inline media cap
 
 function parseAbsoluteToolPath(rawPath: string): string {
   if (rawPath.startsWith("file://")) {
@@ -121,7 +124,6 @@ function sniffMultimodalMime(buf: Buffer, filePath: string): string | null {
 }
 
 function decodeTextStrict(buf: Buffer, filePath: string): string {
-  // UTF-16 BOM support
   if (buf.length >= 2 && buf[0] === 0xff && buf[1] === 0xfe) {
     return new TextDecoder("utf-16le", { fatal: true }).decode(buf.subarray(2));
   }
@@ -191,6 +193,39 @@ function sliceRenderedBlob(blob: string, starts: number[], offset: number, slice
   return out;
 }
 
+function readFileHeader(resolvedPath: string): Buffer {
+  const header = Buffer.alloc(MAX_HEADER_BYTES);
+  let fd: number;
+  try {
+    fd = openSync(resolvedPath, "r");
+  } catch (err) {
+    const code = (err as NodeJS.ErrnoException).code;
+    if (code === "EACCES" || code === "EPERM") {
+      throw new AgyToolExecutionError(`failed to read file: open ${resolvedPath}: permission denied`);
+    }
+    throw new AgyToolExecutionError(`failed to read file: ${(err as Error).message}`);
+  }
+  let bytesRead = 0;
+  try {
+    bytesRead = readSync(fd, header, 0, MAX_HEADER_BYTES, 0);
+  } finally {
+    closeSync(fd);
+  }
+  return header.subarray(0, bytesRead);
+}
+
+function readWholeFile(resolvedPath: string): Buffer {
+  try {
+    return readFileSync(resolvedPath);
+  } catch (err) {
+    const code = (err as NodeJS.ErrnoException).code;
+    if (code === "EACCES" || code === "EPERM") {
+      throw new AgyToolExecutionError(`failed to read file: open ${resolvedPath}: permission denied`);
+    }
+    throw new AgyToolExecutionError(`failed to read file: ${(err as Error).message}`);
+  }
+}
+
 export function executeReadFile(args: Record<string, unknown>): FileToolExecutionOutput {
   const rawPath = String(args.Path ?? "");
   if (rawPath === "") {
@@ -250,31 +285,42 @@ export function executeReadFile(args: Record<string, unknown>): FileToolExecutio
   }
 
   const created = formatAgyTimestamp();
-  let raw: Buffer;
-  try {
-    raw = readFileSync(resolvedPath);
-  } catch (err) {
-    const code = (err as NodeJS.ErrnoException).code;
-    if (code === "EACCES" || code === "EPERM") {
-      throw new AgyToolExecutionError(`failed to read file: open ${resolvedPath}: permission denied`);
+  const fileHeader = readFileHeader(resolvedPath);
+
+  const mediaMime = sniffMultimodalMime(fileHeader, resolvedPath);
+  if (mediaMime) {
+    if (st.size > MAX_MEDIA_BYTES) {
+      throw new AgyToolExecutionError(
+        `file too large for inline media (${st.size} bytes > 8 MiB); use run_command with a tool like sips/ffprobe to inspect`,
+      );
     }
-    throw new AgyToolExecutionError(`failed to read file: ${(err as Error).message}`);
+    const media = readWholeFile(resolvedPath);
+    const completed = formatAgyTimestamp();
+    return {
+      text: `Created At: ${created}\nCompleted At: ${completed}\nShowing binary file of type ${mediaMime}`,
+      images: [{ mimeType: mediaMime, data: media.toString("base64") }],
+    };
   }
+
+  if (fileHeader.includes(0x00)) {
+    let message =
+      `file "${resolvedPath}" appears to be a binary file (no inline media support for this type); refusing to render as text`;
+    if (
+      (fileHeader[0] === 0xff && fileHeader[1] === 0xfe)
+      || (fileHeader[0] === 0xfe && fileHeader[1] === 0xff)
+    ) {
+      message += " (UTF-16 text contains NUL bytes and is not decoded)";
+    }
+    throw new AgyToolExecutionError(message);
+  }
+
+  const raw = readWholeFile(resolvedPath);
 
   if (raw.length === 0) {
     const completed = formatAgyTimestamp();
     return {
       text: `Created At: ${created}\nCompleted At: ${completed}\nFile is empty`,
       images: [],
-    };
-  }
-
-  const mediaMime = sniffMultimodalMime(raw, resolvedPath);
-  if (mediaMime) {
-    const completed = formatAgyTimestamp();
-    return {
-      text: `Created At: ${created}\nCompleted At: ${completed}\nShowing binary file of type ${mediaMime}`,
-      images: [{ mimeType: mediaMime, data: raw.toString("base64") }],
     };
   }
 
@@ -528,7 +574,6 @@ function computeLineDiffCounts(oldStr: string, newStr: string): { added: number;
   if (n === 0 || m === 0) {
     return { added: m, removed: n };
   }
-  // Exact O(n*m) LCS for typical files; bounded memory fallback if very large
   if (n * m > 25_000_000) {
     let prefix = 0;
     while (prefix < n && prefix < m && a[prefix] === b[prefix]) prefix += 1;
@@ -565,7 +610,6 @@ export function executeEditFile(args: Record<string, unknown>): FileToolExecutio
   const created = formatAgyTimestamp();
 
   if (!existsSync(cleanPath)) {
-    // Distinguish dangling symlink (existsSync false while lstatSync succeeds) -> same agy message
     try {
       lstatSync(cleanPath);
     } catch {

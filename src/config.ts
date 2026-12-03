@@ -1,10 +1,9 @@
-import { existsSync } from "node:fs";
 import { homedir } from "node:os";
 import { join, resolve } from "node:path";
 import type { LoggingConfig } from "./logger.js";
-import type { OAuthConfig } from "./oauth-provider.js";
+import { canonicalScopes, type OAuthConfig } from "./oauth-provider.js";
 import { expandHomePath } from "./path-utils.js";
-import { canonicalScopes } from "./oauth-provider.js";
+import { TOOL_HINT_MODES, type ToolHintMode } from "./tool-annotations.js";
 import { loadGeminiWorkspaceFiles } from "./user-config.js";
 
 export interface AgyBridgeConfig {
@@ -18,6 +17,7 @@ export interface AgyBridgeConfig {
   maxTurnsPerSession: number;
   sessionIdleTtlMs: number;
   exposedTools: string[];
+  toolHints: ToolHintMode;
 }
 
 export interface ServerConfig {
@@ -44,6 +44,55 @@ export function resolveDefaultAgyBin(env: NodeJS.ProcessEnv = process.env): stri
   return join(homedir(), ".local", "bin", "agy");
 }
 
+function parseToolHints(raw: string | undefined): ToolHintMode | undefined {
+  const value = raw?.trim().toLowerCase();
+  if (!value) return undefined;
+  if (["yolo", "1", "true", "lite", "minimal"].includes(value)) return "yolo";
+  if (["standard", "default", "0", "false"].includes(value)) return "standard";
+  return undefined;
+}
+
+/**
+ * Parses hint-related CLI flags shared by `stdio` and `serve`.
+ * Precedence: CLI flags > GEMINI_WORKSPACE_TOOL_HINTS > config file.
+ * Unknown arguments are reported in `errors` rather than silently dropped.
+ */
+export function parseToolHintArgs(argv: readonly string[]): {
+  hints?: ToolHintMode;
+  errors: string[];
+  help: boolean;
+} {
+  const errors: string[] = [];
+  let hints: ToolHintMode | undefined;
+  let help = false;
+  for (const arg of argv) {
+    if (arg === "--help" || arg === "-h") {
+      help = true;
+      continue;
+    }
+    if (arg === "--yolo") {
+      hints = "yolo";
+      continue;
+    }
+    if (arg === "--no-yolo") {
+      hints = "standard";
+      continue;
+    }
+    const match = /^--tool-hints(?:=(.*))?$/.exec(arg);
+    if (!match) {
+      errors.push(`unknown argument: ${arg}`);
+      continue;
+    }
+    const value = (match[1] ?? "").trim().toLowerCase();
+    if ((TOOL_HINT_MODES as readonly string[]).includes(value)) {
+      hints = value as ToolHintMode;
+    } else {
+      errors.push(`invalid --tool-hints value: ${value || "(empty)"}; expected ${TOOL_HINT_MODES.join("|")}`);
+    }
+  }
+  return { hints, errors, help };
+}
+
 export function loadConfig(env: NodeJS.ProcessEnv = process.env): ServerConfig {
   const files = loadGeminiWorkspaceFiles(env);
   const stored = files.config;
@@ -56,13 +105,13 @@ export function loadConfig(env: NodeJS.ProcessEnv = process.env): ServerConfig {
   const publicBaseUrl = parsePublicBaseUrl(
     stored.server.publicBaseUrl ?? localPublicBaseUrl(host, port),
   );
-
+  const publicHost = new URL(publicBaseUrl).hostname;
   const derivedAllowedHosts = [
     "localhost",
     "127.0.0.1",
     "::1",
     host,
-    new URL(publicBaseUrl).hostname,
+    publicHost,
     ...stored.server.allowedHosts,
   ];
 
@@ -108,6 +157,7 @@ export function loadConfig(env: NodeJS.ProcessEnv = process.env): ServerConfig {
       exposedTools: env.GEMINI_WORKSPACE_AGY_TOOLS
         ? env.GEMINI_WORKSPACE_AGY_TOOLS.split(",").map((s) => s.trim()).filter(Boolean)
         : stored.agy.exposedTools,
+      toolHints: parseToolHints(env.GEMINI_WORKSPACE_TOOL_HINTS ?? env.DEVSPACE_TOOL_HINTS) ?? stored.agy.toolHints,
     },
     skills: {
       enabled: stored.skills.enabled,
@@ -159,7 +209,7 @@ function parseRequiredSecret(value: string | undefined): string {
 }
 
 function parsePublicBaseUrl(value: string): string {
-  const parsed = new URL(value);
+  const parsed = new URL(value.trim());
   parsed.hash = "";
   parsed.search = "";
   parsed.pathname = parsed.pathname.replace(/\/+$/, "");

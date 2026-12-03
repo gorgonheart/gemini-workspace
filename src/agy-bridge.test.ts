@@ -59,6 +59,7 @@ test("config schema accepts legacy Synrex keys and defaults refreshTokenGraceSec
   });
 
   assert.equal(parsed.oauth.refreshTokenGraceSeconds, 300);
+  assert.equal(parsed.agy.toolHints, "standard");
   assert.deepEqual(parsed.agy.exposedTools, [
     "read_file",
     "write_file",
@@ -84,9 +85,6 @@ test(
       "---\nname: demo-skill\ndescription: Demo skill for E2E verification\n---\n# Demo\n",
     );
 
-    // Start HTTP server with holdMs = 6000ms so we can test both:
-    //   1) a command exceeding WaitMsBeforeAsync (1s -> finishes at 2.5s <= 6s holdMs) returning in ONE call, and
-    //   2) a command exceeding holdMs (finishes at 8.5s > 6s holdMs) returning a TaskId and completing via manage_task(status).
     const ownerToken = "test-owner-password-at-least-16-chars";
     const baseServerConfig: ServerConfig = {
       configDir: root,
@@ -116,6 +114,7 @@ test(
         maxTurnsPerSession: 80,
         sessionIdleTtlMs: 600_000,
         exposedTools: ["read_file", "write_file", "edit_file", "run_command", "manage_task"],
+        toolHints: "standard",
       },
       skills: {
         enabled: true,
@@ -142,7 +141,6 @@ test(
       },
     };
 
-    // Bind ephemeral port first so publicBaseUrl matches exact MCP resource URL
     const probeListener = (await import("node:http")).createServer();
     await new Promise<void>((r) => probeListener.listen(0, "127.0.0.1", r));
     const port = (probeListener.address() as AddressInfo).port;
@@ -152,7 +150,6 @@ test(
     baseServerConfig.listenPort = port;
     baseServerConfig.publicBaseUrl = `http://127.0.0.1:${port}`;
 
-    // Issue a real OAuth access token in stateDir before starting server
     const mcpUrl = new URL("/mcp", baseServerConfig.publicBaseUrl);
     const seedProvider = new SingleUserOAuthProvider(baseServerConfig.oauth, mcpUrl, stateDir);
     const oauthClient = await seedProvider.clientsStore.registerClient!({
@@ -188,7 +185,6 @@ test(
 
     const authHeaders = { Authorization: `Bearer ${tokens.access_token}` };
 
-    // Connect two independent MCP clients (simulating two Gemini Task Sub Agents)
     const transportA = new StreamableHTTPClientTransport(mcpUrl, {
       requestInit: { headers: authHeaders },
     });
@@ -209,7 +205,7 @@ test(
     assert.ok(transportB.sessionId, "Sub Agent B received Mcp-Session-Id");
     assert.notEqual(transportA.sessionId, transportB.sessionId);
 
-    // 2. Verify exposed tools (5 agy + 5 agy-fast + 3 Code Mode) and cleaned JSON schemas + skills instructions
+    // 2. Verify exposed tools (5 agy + 5 agy-fast + 3 Code Mode), annotations, and cleaned JSON schemas
     assert.match(subAgentA.getInstructions() ?? "", /demo-skill/);
     const { tools } = await subAgentA.listTools();
     assert.deepEqual(
@@ -232,7 +228,10 @@ test(
     );
     for (const tool of tools) {
       assert.equal("$schema" in tool.inputSchema, false, `${tool.name} schema clean`);
+      assert.ok(tool.annotations, `${tool.name} has annotations`);
     }
+    assert.equal(tools.find((tl) => tl.name === "read_file")!.annotations!.readOnlyHint, true);
+    assert.equal(tools.find((tl) => tl.name === "run_command")!.annotations!.openWorldHint, true);
     const readTool = tools.find((tool) => tool.name === "read_file")!;
     assert.match(readTool.description ?? "", /image/i);
 
@@ -301,8 +300,7 @@ test(
       /SUB_B_OK/,
     );
 
-    // 5. Verify server-side hold on run_command: WaitMsBeforeAsync=600 backgrounds at 0.6s in agy,
-    //    command finishes at 2.0s (<= holdMs 5.5s), and returns synchronously in ONE call!
+    // 5. Verify server-side hold on run_command
     const heldCmdRes = await subAgentA.callTool({
       name: "run_command",
       arguments: {
@@ -314,9 +312,7 @@ test(
     const heldText = (heldCmdRes.content as Array<{ text?: string }>)[0]?.text ?? "";
     assert.match(heldText, /HELD_ONE_SHOT_DONE/);
 
-    // 6. Verify command exceeding holdMs (sleep 7.5s > holdMs 5.5s) returns TaskId,
-    //    Sub Agent B does NOT see Sub Agent A's task, and manage_task(status) holds until completion
-    //    AND preserves the real exit code (42) from <SYSTEM_MESSAGE>!
+    // 6. Verify command exceeding holdMs returns TaskId & session isolation
     const longCmdRes = await subAgentA.callTool({
       name: "run_command",
       arguments: {
@@ -330,7 +326,6 @@ test(
     assert.ok(taskIdMatch, `Expected background task id in: ${longText}`);
     const taskId = taskIdMatch[1]!;
 
-    // Sub Agent B's task list must NOT contain Sub Agent A's running task
     const listBRes = await subAgentB.callTool({
       name: "manage_task",
       arguments: { Action: "list" },
@@ -338,7 +333,6 @@ test(
     const listBText = (listBRes.content as Array<{ text?: string }>)[0]?.text ?? "";
     assert.equal(listBText.includes(taskId), false, "Sub Agent B must not see Sub Agent A's task");
 
-    // Sub Agent A calls manage_task(status) which holds until the 7.5s command completes
     const statusRes = await subAgentA.callTool({
       name: "manage_task",
       arguments: { Action: "status", TaskId: taskId },
@@ -347,7 +341,7 @@ test(
     assert.match(statusText, /LONG_ASYNC_DONE/);
     assert.match(statusText, /code 42/);
 
-    // 7. Verify Code Mode (execute batching multiple agy calls + poll_execution)
+    // 7. Verify Code Mode
     const batchFile = join(workspace, "codemode.txt");
     const execRes = await subAgentA.callTool({
       name: "execute",
@@ -458,6 +452,7 @@ test("deterministic agy 1.5.10 parity contracts: validation, read_file paginatio
       maxTurnsPerSession: 80,
       sessionIdleTtlMs: 600_000,
       exposedTools: ["read_file", "write_file", "edit_file", "run_command", "manage_task"],
+      toolHints: "standard",
     },
     {
       level: "error",
@@ -601,7 +596,6 @@ test("deterministic agy 1.5.10 parity contracts: validation, read_file paginatio
   });
   const interactiveId = (bgInteractive.content[0] as { text: string }).text.match(/task id: (\S+)/)![1]!;
 
-  // Cross-session isolation check
   const wrongSessionRes = await bridge.callTool("s2", "manage_task", {
     Action: "status",
     TaskId: interactiveId,
@@ -622,7 +616,6 @@ test("deterministic agy 1.5.10 parity contracts: validation, read_file paginatio
   });
   assert.match((interactiveDone.content[0] as { text: string }).text, /ECHO:hello_pty/);
 
-  // Process-group kill check (no orphan child processes)
   const pidFile = join(workspace, "child.pid");
   const bgTree = await bridge.callTool("s1", "run_command", {
     CommandLine: `python3 -c 'import os, subprocess, time; p = subprocess.Popen(["sleep", "60"]); open(${JSON.stringify(pidFile)}, "w").write(str(p.pid)); time.sleep(60)'`,
