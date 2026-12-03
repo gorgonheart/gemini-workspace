@@ -1,6 +1,7 @@
 import { randomBytes } from "node:crypto";
 import { existsSync } from "node:fs";
 import { homedir } from "node:os";
+import { delimiter, join } from "node:path";
 import { StdioServerTransport } from "@modelcontextprotocol/sdk/server/stdio.js";
 import { AgyBridge } from "./agy-bridge.js";
 import { CodeModeManager } from "./code-mode.js";
@@ -39,11 +40,19 @@ function redirectLogsToStderr(): void {
 
 function ensureGuiPath(): void {
   const home = homedir();
-  const extraPaths = [`${home}/.bun/bin`, "/opt/homebrew/bin", "/usr/local/bin", `${home}/.local/bin`];
-  const currentPath = (process.env.PATH ?? "").split(":").filter(Boolean);
-  const missingPaths = extraPaths.filter((p) => existsSync(p) && !currentPath.includes(p));
+  const isWin = process.platform === "win32";
+  const extraPaths = isWin
+    ? [join(home, ".bun", "bin"), join(home, ".local", "bin")]
+    : [join(home, ".bun", "bin"), "/opt/homebrew/bin", "/usr/local/bin", join(home, ".local", "bin")];
+  const currentPath = (process.env.PATH ?? "").split(delimiter).filter(Boolean);
+  const currentSet = isWin
+    ? new Set(currentPath.map((p) => p.toLowerCase()))
+    : new Set(currentPath);
+  const missingPaths = extraPaths.filter(
+    (p) => existsSync(p) && !currentSet.has(isWin ? p.toLowerCase() : p),
+  );
   if (missingPaths.length > 0) {
-    process.env.PATH = [...currentPath, ...missingPaths].join(":");
+    process.env.PATH = [...currentPath, ...missingPaths].join(delimiter);
   }
 }
 

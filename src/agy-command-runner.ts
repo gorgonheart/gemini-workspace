@@ -284,20 +284,39 @@ function collectDescendantPids(rootPid: number): number[] {
   return found;
 }
 
+function killWindowsProcessTree(pid: number): boolean {
+  const systemRoot = process.env.SystemRoot || process.env.WINDIR;
+  const taskkillBin = systemRoot ? join(systemRoot, "System32", "taskkill.exe") : "taskkill.exe";
+  try {
+    execFileSync(taskkillBin, ["/PID", String(pid), "/T", "/F"], {
+      stdio: "ignore",
+      timeout: 3_000,
+      windowsHide: true,
+    });
+    return true;
+  } catch {
+    return false;
+  }
+}
+
 function killProcessTreeHard(shellPid: number | undefined, wrapperProc: ChildProcess): void {
   const targetPid = shellPid ?? wrapperProc.pid;
-  if (targetPid && process.platform !== "win32") {
-    const descendants = collectDescendantPids(targetPid);
-    try {
-      process.kill(-targetPid, "SIGKILL");
-    } catch {
-      // ignore ESRCH
-    }
-    for (const dpid of descendants.reverse()) {
+  if (targetPid) {
+    if (process.platform === "win32") {
+      killWindowsProcessTree(targetPid);
+    } else {
+      const descendants = collectDescendantPids(targetPid);
       try {
-        process.kill(dpid, "SIGKILL");
+        process.kill(-targetPid, "SIGKILL");
       } catch {
         // ignore ESRCH
+      }
+      for (const dpid of descendants.reverse()) {
+        try {
+          process.kill(dpid, "SIGKILL");
+        } catch {
+          // ignore ESRCH
+        }
       }
     }
   }
@@ -998,12 +1017,24 @@ export async function executeManageTask(
       if (ghost && isPidAlive(ghost.shellPid)) {
         const pid = ghost.shellPid!;
         let killed = false;
-        for (const target of [-pid, pid]) {
-          try {
-            process.kill(target, "SIGKILL");
-            killed = true;
-          } catch {
-            // Try process group then single pid.
+        if (process.platform === "win32") {
+          killed = killWindowsProcessTree(pid);
+          if (!killed) {
+            try {
+              process.kill(pid, "SIGKILL");
+              killed = true;
+            } catch {
+              // ignore
+            }
+          }
+        } else {
+          for (const target of [-pid, pid]) {
+            try {
+              process.kill(target, "SIGKILL");
+              killed = true;
+            } catch {
+              // Try process group then single pid.
+            }
           }
         }
         if (!killed) {
